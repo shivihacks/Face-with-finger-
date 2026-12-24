@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>FaceSense AI – Face and hand tracking</title>
+<style>
+:root{--bg:#050a12;--card:#0c1522;--line:#1d2c40;--text:#e8f3ff;--dim:#8aa0b8;--face:#39ff14;--lh:#00e5ff;--rh:#ff2bd6}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.45 system-ui,Roboto,sans-serif;padding:12px 12px calc(12px + env(safe-area-inset-bottom))}
+main{max-width:1100px;margin:auto;display:grid;gap:12px}
+h1{font-size:1.6rem;color:var(--face);text-shadow:0 0 14px #39ff1480}
+header p{color:var(--dim)}
+.stage{position:relative;background:#000;border:1px solid var(--face);border-radius:18px;overflow:hidden;min-height:280px;display:grid;place-items:center;box-shadow:0 0 22px #39ff1433}
+canvas{width:100%;max-height:72vh;object-fit:contain;display:block}
+video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+#msg{position:absolute;padding:20px;text-align:center;color:var(--dim)}
+.controls{display:grid;grid-template-columns:2fr 1fr 1fr;gap:8px}
+button{padding:13px 8px;border-radius:12px;border:1px solid var(--face);background:transparent;color:var(--text);font:600 14px system-ui}
+button#start{background:var(--face);color:#041004}
+button:disabled{opacity:.4}
+button:focus-visible{outline:3px solid #fff}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+section{background:var(--card);border:1px solid var(--line);border-top:3px solid var(--c,var(--face));border-radius:14px;padding:14px;min-width:0}
+h2{font-size:1rem;color:var(--c,var(--face));margin-bottom:8px}
+.big{font-size:1.6rem;font-weight:700}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{text-align:left;padding:4px 2px;border-bottom:1px solid var(--line)}
+.open{color:var(--face);font-weight:700}.closed{color:var(--dim)}
+.bar{display:grid;grid-template-columns:80px 1fr 38px;gap:8px;align-items:center}
+.bar i{height:7px;background:var(--face);border-radius:4px;display:block}
+</style>
+</head>
+<body>
+<main>
+<header><h1>FaceSense AI</h1><p>Live face, expression, hand and finger tracking. Video stays on your device.</p></header>
+<div class="stage"><canvas id="cv" width="640" height="480"></canvas><div id="msg">Tap “Start camera” and allow access.</div><video id="vid" playsinline muted></video></div>
+<div class="controls"><button id="start">Start camera</button><button id="flip">Switch</button><button id="stop" disabled>Stop</button></div>
+<div class="grid">
+<section><h2>Face detection</h2><div class="big" id="faces">0 faces</div><div id="faceInfo">Waiting for camera</div></section>
+<section><h2>Facial expression estimate</h2><div class="big" id="expr">–</div><div id="bars"></div></section>
+<section style="--c:var(--lh)"><h2>Left hand tracking</h2><div id="hand0"></div></section>
+<section style="--c:var(--rh)"><h2>Right hand tracking</h2><div id="hand1"></div></section>
+<section><h2>Finger counter</h2><div id="count"></div></section>
+<section><h2>Gesture recognition</h2><div id="gest"></div></section>
+<section><h2>FPS and detection status</h2><div class="big" id="fps">0 FPS</div><div id="hands">0 hands</div><div id="status" role="status">Idle</div></section>
+</div>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id), video=$('vid'), cv=$('cv'), ctx=cv.getContext('2d');
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/';
+const NAMES=['Thumb','Index','Middle','Ring','Little'], TIPS=[4,8,12,16,20], COL=['#00e5ff','#ff2bd6'], SIDE=['Left','Right'];
+const CHAINS=[[0,1,2,3,4],[0,5,6,7,8],[9,10,11,12],[13,14,15,16],[0,17,18,19,20],[5,9,13,17]];
+let vision, faceAI, handAI, stream, raf=0, facing='user', run=0, lastTime=-1, lastUI=0, frames=0, fpsAt=0;
+
+const status=t=>$('status').textContent=t;
+
+async function loadModels(){
+  if(faceAI&&handAI) return;
+  status('Loading AI models…');
+  vision ||= await import(CDN+'/vision_bundle.mjs');
+  const files=await vision.FilesetResolver.forVisionTasks(CDN+'/wasm');
+  const make=async(Task,path,extra)=>{
+    const opt=delegate=>({baseOptions:{modelAssetPath:MODEL+path,delegate},runningMode:'VIDEO',...extra});
+    try{return await Task.createFromOptions(files,opt('GPU'))}
+    catch{return await Task.createFromOptions(files,opt('CPU'))}
+  };
+  faceAI ||= await make(vision.FaceLandmarker,'face_landmarker/face_landmarker/float16/1/face_landmarker.task',{numFaces:2,outputFaceBlendshapes:true});
+  handAI ||= await make(vision.HandLandmarker,'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',{numHands:2,minHandDetectionConfidence:.6,minTrackingConfidence:.5});
+}
+
+function release(){
+  cancelAnimationFrame(raf);
+  stream?.getTracks().forEach(t=>t.stop());
+  stream=null; video.srcObject=null; lastTime=-1;
+}
+function stop(text='Stopped'){
+  run++; release();
+  ctx.clearRect(0,0,cv.width,cv.height);
+  $('msg').hidden=false; $('msg').textContent=text==='Stopped'?'Camera is off.':text;
+  $('start').disabled=false; $('stop').disabled=true;
+  render([], [null,null]); $('fps').textContent='0 FPS'; status(text);
+}
+
+async function start(){
+  const id=++run; release();
+  $('start').disabled=true; $('stop').disabled=false; $('msg').hidden=false;
+  $('msg').textContent='Starting…';
+  try{
+    if(!navigator.mediaDevices?.getUserMedia) throw new Error('Camera needs HTTPS or localhost in a modern browser.');
+    await loadModels();
+    if(id!==run) return;
+    status('Requesting camera permission…');
+    const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:640},height:{ideal:480}}});
+    if(id!==run){s.getTracks().forEach(t=>t.stop());return}
+    stream=s; video.srcObject=s; await video.play();
+    if(id!==run) return;
+    s.getVideoTracks()[0].onended=()=>stop('Camera disconnected. Tap Start camera.');
+    $('msg').hidden=true; status('Detecting'); fpsAt=performance.now(); frames=0;
+    raf=requestAnimationFrame(loop);
+  }catch(e){
+    if(id!==run) return;
+    const m={NotAllowedError:'Camera permission denied. Allow it in your browser’s site settings, then try again.',NotFoundError:'No camera found.',NotReadableError:'Camera is busy. Close other camera apps and try again.'};
+    stop(m[e.name]||'Could not start: '+e.message);
+  }
+}
+
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z);
+function bend(a,b,c){
+  const u=[b.x-a.x,b.y-a.y,b.z-a.z], v=[c.x-b.x,c.y-b.y,c.z-b.z];
+  const cos=(u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/(Math.hypot(...u)*Math.hypot(...v)||1);
+  return Math.acos(Math.max(-1,Math.min(1,cos)))*180/Math.PI;
+}
+// w: 3D world landmarks (metres), p: mirrored screen points
+function analyse(w,p){
+  const palm=dist(w[5],w[17]);
+  const open=[bend(w[2],w[3],w[4])<45 && dist(w[4],w[17])>palm*1.3 && dist(w[4],w[5])>palm*.6];
+  for(const m of [5,9,13,17]) open.push(bend(w[m],w[m+1],w[m+3])<60 && dist(w[m+3],w[0])>dist(w[m+1],w[0]));
+  const [t,i,m,r,l]=open, n=open.filter(Boolean).length;
+  const dx=p[4].x-p[2].x, dy=p[4].y-p[2].y;
+  let g='Unrecognised';
+  if(dist(w[4],w[8])<palm*.45 && m&&r&&l) g='OK sign';
+  else if(t&&!i&&!m&&!r&&!l) g=dy<-Math.abs(dx)?'Thumbs up':'Thumb extended';
+  else if(n===0) g='Closed fist';
+  else if(n===5) g='Open palm';
+  else if(!t&&i&&m&&r&&l) g='Four fingers';
+  else if(i&&m&&r&&!l) g=t?'Unrecognised':'Three fingers';
+  else if(t&&i&&m&&!r&&!l) g='Three fingers';
+  else if(!t&&i&&m&&!r&&!l) g='Peace sign';
+  else if(i&&!m&&!r&&!l) g='Pointing finger';
+  return {open,n,g};
+}
+
+function drawFace(pts){
+  const d=new vision.DrawingUtils(ctx), F=vision.FaceLandmarker;
+  d.drawConnectors(pts,F.FACE_LANDMARKS_TESSELATION,{color:'#39ff1455',lineWidth:.7});
+  for(const k of ['FACE_OVAL','LIPS','LEFT_EYE','RIGHT_EYE','LEFT_EYEBROW','RIGHT_EYEBROW'])
+    d.drawConnectors(pts,F['FACE_LANDMARKS_'+k],{color:'#39ff14',lineWidth:1.6});
+}
+function drawHand(h,side){
+  const W=cv.width,H=cv.height,c=COL[side],k=Math.max(1,W/640);
+  ctx.strokeStyle=ctx.fillStyle=c; ctx.lineWidth=3*k; ctx.shadowColor=c; ctx.shadowBlur=8;
+  for(const chain of CHAINS){ctx.beginPath();chain.forEach((n,j)=>ctx[j?'lineTo':'moveTo'](h.p[n].x*W,h.p[n].y*H));ctx.stroke()}
+  h.p.forEach((q,n)=>{ctx.beginPath();ctx.arc(q.x*W,q.y*H,(TIPS.includes(n)?7:3.5)*k,0,7);ctx.fill()});
+  ctx.shadowBlur=0; ctx.font=`bold ${13*k}px system-ui`; ctx.textAlign='center';
+  ctx.lineWidth=3*k; ctx.strokeStyle='#000';
+  TIPS.forEach((n,j)=>{const x=h.p[n].x*W,y=h.p[n].y*H-11*k;ctx.strokeText(NAMES[j],x,y);ctx.fillStyle='#fff';ctx.fillText(NAMES[j],x,y)});
+}
+
+function expression(shapes){
+  const s={}; shapes.forEach(c=>s[c.categoryName]=c.score);
+  const avg=n=>((s[n+'Left']||0)+(s[n+'Right']||0))/2;
+  const e={Happy:avg('mouthSmile'),Surprised:((s.jawOpen||0)+(s.browInnerUp||0))/2,Sad:Math.min(1,avg('mouthFrown')*2+(s.browInnerUp||0)*.25),Angry:Math.min(1,avg('browDown')*1.2)};
+  e.Neutral=Math.max(0,1-Math.max(...Object.values(e))*1.6);
+  return Object.entries(e).sort((a,b)=>b[1]-a[1]);
+}
+
+function render(faces,hands){
+  const n=faces.length, count=hands.filter(Boolean).length;
+  $('faces').textContent=n+(n===1?' face':' faces');
+  $('hands').textContent=count+(count===1?' hand':' hands')+' detected';
+  $('faceInfo').textContent=n?'478 landmarks per face tracked':stream?'No face in view':'Waiting for camera';
+  const e=n?expression(faces[0]):null;
+  $('expr').textContent=e?e[0][0]:'–';
+  $('bars').innerHTML=e?e.map(([k,v])=>`<div class="bar">${k}<span><i style="width:${v*100}%"></i></span>${Math.round(v*100)}%</div>`).join(''):'';
+  hands.forEach((h,s)=>{
+    $('hand'+s).innerHTML=h?`21 landmarks tracked<table><tr><th>Fingertip</th><th>Across</th><th>Down</th></tr>${TIPS.map((t,j)=>`<tr><td>${NAMES[j]}</td><td>${Math.round(h.p[t].x*100)}%</td><td>${Math.round(h.p[t].y*100)}%</td></tr>`).join('')}</table>`:'Not in view';
+  });
+  const cell=(h,j)=>h?`<td class="${h.open[j]?'open':'closed'}">${h.open[j]?'Open':'Closed'}</td>`:'<td class="closed">–</td>';
+  $('count').innerHTML=`<table><tr><th>Finger</th><th style="color:var(--lh)">Left</th><th style="color:var(--rh)">Right</th></tr>${NAMES.map((f,j)=>`<tr><td>${f}</td>${hands.map(h=>cell(h,j)).join('')}</tr>`).join('')}<tr><th>Total</th>${hands.map(h=>`<th>${h?h.n:'–'}</th>`).join('')}</tr></table>`;
+  $('gest').innerHTML=hands.map((h,s)=>`<div style="color:${COL[s]}">${SIDE[s]} hand</div><div class="big">${h?h.g:'–'}</div>`).join('');
+}
+
+function loop(now){
+  raf=requestAnimationFrame(loop);
+  if(video.readyState<2||video.currentTime===lastTime) return;
+  lastTime=video.currentTime;
+  try{
+    const W=video.videoWidth,H=video.videoHeight;
+    if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+    // draw and detect the same video frame in one tick so overlays stay in sync
+    ctx.save(); if(facing==='user'){ctx.translate(W,0);ctx.scale(-1,1)} ctx.drawImage(video,0,0,W,H); ctx.restore();
+    const fr=faceAI.detectForVideo(video,now), hr=handAI.detectForVideo(video,now);
+    const flip=l=>facing==='user'?l.map(q=>({...q,x:1-q.x})):l;
+    fr.faceLandmarks.forEach(f=>drawFace(flip(f)));
+    const hands=[null,null];
+    hr.landmarks.forEach((lm,i)=>{
+      // MediaPipe labels assume a mirrored input; raw camera frames are not, so swap
+      let side=hr.handedness[i][0].categoryName==='Left'?1:0;
+      if(hands[side]) side=1-side;
+      const p=flip(lm), h={p,...analyse(hr.worldLandmarks[i],p)};
+      hands[side]=h; drawHand(h,side);
+    });
+    frames++;
+    if(now-fpsAt>=1000){$('fps').textContent=Math.round(frames*1000/(now-fpsAt))+' FPS';frames=0;fpsAt=now}
+    if(now-lastUI>150){lastUI=now;render(fr.faceBlendshapes.map(b=>b.categories),hands)}
+  }catch(e){stop('Detection error: '+e.message)}
+}
+
+$('start').onclick=start;
+$('stop').onclick=()=>stop();
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';if(!$('stop').disabled)start()};
+addEventListener('pagehide',()=>stop());
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&!$('stop').disabled)stop('Paused. Tap Start camera to resume.')});
+render([], [null,null]);
+</script>
+</body>
+</html>
